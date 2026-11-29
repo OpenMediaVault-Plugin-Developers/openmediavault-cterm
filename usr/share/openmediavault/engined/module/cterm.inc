@@ -27,10 +27,11 @@ class OMVModuleCTerm extends \OMV\Engine\Module\ServiceAbstract
     final public function onModifySslCertificate($type, $path, $object)
     {
         $db = \OMV\Config\Database::getInstance();
-        $webadmin = $db->getAssoc("conf.webadmin");
-        if (!empty($webadmin['sslcertificateref']) &&
+        $webadmin = $db->get("conf.webadmin");
+        $certRef = $webadmin->get("sslcertificateref");
+        if (!empty($certRef) &&
             isset($object['uuid']) &&
-            $webadmin['sslcertificateref'] === $object['uuid']) {
+            $certRef === $object['uuid']) {
             $this->setDirty();
         }
     }
