@@ -8,6 +8,10 @@
 # generated backend config, nginx location and listening address. The
 # original cterm configuration is restored and redeployed on exit.
 #
+# The SSL certificate listener test creates and deletes a throwaway
+# certificate and briefly points the web UI config at it in the database;
+# nothing is deployed for it and the web UI config is restored on exit.
+#
 # Requirements:
 #   - Run as root
 #   - OMV with the cterm plugin installed
@@ -178,8 +182,36 @@ if [ -z "$ORIG_CONF" ]; then
     echo "Could not read $CONF_ID. Is openmediavault-cterm installed?" >&2
     exit 1
 fi
+DIRTY_FILE="/var/lib/openmediavault/dirtymodules.json"
+NEW_UUID="fa4b1c66-ef79-11e5-87a0-0002b3a176b4"
+WEBADMIN=$(omv-confdbadm read "conf.webadmin" 2>/dev/null)
+WEBADMIN_CHANGED=0
+TEST_CERT_UUID=""
+
+# Put the original web UI config back (SSL certificate listener test).
+restore_webadmin() {
+    [ "$WEBADMIN_CHANGED" = "1" ] || return 0
+    omv-confdbadm update "conf.webadmin" "$WEBADMIN" >/dev/null 2>&1 \
+        && WEBADMIN_CHANGED=0
+}
+
+# Delete the throwaway certificate (SSL certificate listener test).
+delete_test_cert() {
+    [ -n "$TEST_CERT_UUID" ] && [ "$TEST_CERT_UUID" != "$NEW_UUID" ] || return 0
+    omv-rpc -u admin "CertificateMgmt" "delete" "{\"uuid\":\"$TEST_CERT_UUID\"}" \
+        >/dev/null 2>&1 && TEST_CERT_UUID=""
+}
+
 cleanup() {
     section "Cleanup"
+    if [ "$WEBADMIN_CHANGED" = "1" ]; then
+        info "Restoring original web UI config"
+        restore_webadmin
+    fi
+    if [ -n "$TEST_CERT_UUID" ] && [ "$TEST_CERT_UUID" != "$NEW_UUID" ]; then
+        info "Deleting test certificate"
+        delete_test_cert
+    fi
     info "Restoring original cterm config"
     omv-confdbadm update "$CONF_ID" "$ORIG_CONF" >/dev/null 2>&1 || true
     # Cterm.set marks the module dirty; deploying with --append-dirty puts
@@ -227,7 +259,6 @@ listen_addrs() {
 }
 
 ORIG_PORT=$(json_get "$ORIG_CONF" "port")
-WEBADMIN=$(omv-confdbadm read "conf.webadmin" 2>/dev/null)
 WEB_SSL=$(echo "$WEBADMIN" | python3 -c "import sys,json; print('1' if json.load(sys.stdin).get('enablessl') else '0')")
 
 # ---------------------------------------------------------------------------
@@ -385,6 +416,99 @@ if grep -q "enablenginx and proxypath" "$FORM_YAML"; then
 else
     _fail "Open UI only uses the proxy link when a base path is set" "not found in $FORM_YAML"
 fi
+
+# ---------------------------------------------------------------------------
+# SSL certificate listener
+# ---------------------------------------------------------------------------
+section "SSL certificate listener"
+
+# Regression: modifying any SSL certificate failed because the cterm
+# listener accessed the conf.webadmin ConfigObject as an array. A throwaway
+# self-signed certificate is created through CertificateMgmt, the web UI is
+# pointed at it with omv-confdbadm (no notifications, nothing deployed), and
+# everything is put back afterwards, including the dirty module list.
+
+# True if cterm is in the dirty module list.
+cterm_dirty() {
+    python3 -c "
+import json, sys
+try:
+    sys.exit(0 if 'cterm' in json.load(open('$DIRTY_FILE')) else 1)
+except FileNotFoundError:
+    sys.exit(1)"
+}
+
+# Remove cterm from the dirty module list.
+clear_cterm_dirty() {
+    [ -f "$DIRTY_FILE" ] || return 0
+    python3 -c "
+import json
+m = [x for x in json.load(open('$DIRTY_FILE')) if x != 'cterm']
+json.dump(m, open('$DIRTY_FILE', 'w'))"
+}
+
+# CertificateMgmt.set params for the test certificate with comment $1.
+cert_params() {
+    python3 -c "
+import json, sys
+print(json.dumps({'uuid': sys.argv[1], 'comment': sys.argv[2],
+    'certificate': open(sys.argv[3]).read(),
+    'privatekey': open(sys.argv[4]).read()}))" \
+        "$TEST_CERT_UUID" "$1" "$CERT_DIR/cert.pem" "$CERT_DIR/key.pem"
+}
+
+CERT_DIR=$(mktemp -d)
+if ! openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=omvtest-cterm" \
+    -keyout "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" >/dev/null 2>&1; then
+    _fail "cert: generate test certificate" "openssl req failed"
+else
+    TEST_CERT_UUID="$NEW_UUID"
+    if [ -f "$DIRTY_FILE" ]; then
+        DIRTY_SAVED=$(cat "$DIRTY_FILE")
+    else
+        DIRTY_SAVED="[]"
+    fi
+    if assert_rpc "cert: create test certificate" "CertificateMgmt" "set" \
+        "$(cert_params "omvtest-cterm")"; then
+        TEST_CERT_UUID=$(json_get "$RPC_OUT" uuid)
+
+        # Not the web UI certificate: the save succeeds and cterm stays clean.
+        clear_cterm_dirty
+        assert_rpc "cert: modify a certificate not used by the web UI" \
+            "CertificateMgmt" "set" "$(cert_params "omvtest-cterm unrelated")"
+        if cterm_dirty; then
+            _fail "cert: unrelated certificate leaves cterm clean" "cterm marked dirty"
+        else
+            _pass "cert: unrelated certificate leaves cterm clean"
+        fi
+
+        # The web UI certificate: the save succeeds and cterm is marked dirty.
+        SELECTED_WEBADMIN=$(echo "$WEBADMIN" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+d['sslcertificateref'] = sys.argv[1]
+print(json.dumps(d))" "$TEST_CERT_UUID")
+        if omv-confdbadm update "conf.webadmin" "$SELECTED_WEBADMIN" >/dev/null 2>&1; then
+            WEBADMIN_CHANGED=1
+            clear_cterm_dirty
+            assert_rpc "cert: modify the web UI certificate" \
+                "CertificateMgmt" "set" "$(cert_params "omvtest-cterm selected")"
+            if cterm_dirty; then
+                _pass "cert: web UI certificate marks cterm dirty"
+            else
+                _fail "cert: web UI certificate marks cterm dirty" "cterm not in $DIRTY_FILE"
+            fi
+            restore_webadmin
+        else
+            _fail "cert: point the web UI at the test certificate" "omv-confdbadm update failed"
+        fi
+
+        delete_test_cert
+    fi
+    # Only throwaway objects changed, so drop what the test marked dirty.
+    echo "$DIRTY_SAVED" > "$DIRTY_FILE"
+fi
+rm -rf "$CERT_DIR"
 
 # ---------------------------------------------------------------------------
 # Deploy — reverse proxy
