@@ -1,3 +1,10 @@
+openmediavault-cterm (8.0.6) stable; urgency=low
+
+  * Fix error when modifying an SSL certificate (the web admin config was
+    accessed as an array instead of a ConfigObject)
+
+ -- OpenMediaVault Plugin Developers <plugins@omv-extras.org>  Sun, 29 Nov 2026 16:17:50 +0000
+
 openmediavault-cterm (8.0.5) stable; urgency=low
 
   * Bind the backend to 127.0.0.1 when served through the reverse proxy
